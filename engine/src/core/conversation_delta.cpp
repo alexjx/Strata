@@ -3857,7 +3857,19 @@ bool append_loaded(const std::string& dir, const StoreIdentity& identity, Loaded
     std::set<std::pair<uint64_t, uint64_t>> used_states;
     const StatePolicy policy = !in.include_state ? StatePolicy::kv_only : in.state_policy;
     auto old_ckpt = [&](uint64_t t) -> const CkptRec* { return find_ckpt(s.manifest.default_rec(), t); };
-    // Keep state for exactly one non-head checkpoint: the deepest checkpoint below the live head.  That is the
+    // A persistent grid is independent of the engine's bounded RAM checkpoint list. The append proof
+    // above covers [0,N), so these states still describe the same prefix. Keep their files by reference.
+    std::set<uint64_t> retained;
+    if (options.prefix_interval) {
+        for (auto c : s.manifest.default_rec().checkpoints) {
+            if (!c.tokens || c.tokens > N || c.state_id.zero()) continue;
+            if (c.tokens % options.prefix_interval && !(c.flags & kPinnedCkpt)) continue;
+            if (!retained.insert(c.tokens).second) continue;
+            c.flags = kPinnedCkpt;
+            ckpts.push_back(c);
+        }
+    }
+    // Otherwise keep state for the deepest checkpoint below the live head. That is the
     // engine's turn boundary, the prefix an OpenAI-style next request that replays only content still shares.  Every
     // older checkpoint is demoted (no state); keeping them would cost one ~66 MB state each.
     const ConversationCheckpoint* boundary = nullptr;
@@ -3869,6 +3881,7 @@ bool append_loaded(const std::string& dir, const StoreIdentity& identity, Loaded
     for (const auto& c : meta.checkpoints) {
         CkptRec cr;
         cr.tokens = c.ids.size();
+        if (retained.count(cr.tokens)) continue;
         cr.token_chain_hash = token_chain_hash(c.ids, c.imgs, cr.tokens);
         cr.used = c.used;
         const CkptRec* prior = old_ckpt(cr.tokens);
@@ -4008,6 +4021,19 @@ bool append_loaded(const std::string& dir, const StoreIdentity& identity, Loaded
             for (const auto& sr : new_states) if (sr.id == c.state_id) { found = true; break; }
             if (!found) {
                 const auto it = old_states.find({c.state_id.lo, c.state_id.hi});
+                if (it != old_states.end()) new_states.push_back(*it->second);
+            }
+        }
+    }
+    // Appending to a child must also keep every state referenced by its parent or siblings.
+    if (options.prefix_interval) {
+        for (const auto& other : s.manifest.branches) {
+            if (other.id == s.manifest.default_rec().id) continue;
+            for (const auto& c : other.checkpoints) {
+                if (c.state_id.zero()) continue;
+                const auto key = std::make_pair(c.state_id.lo, c.state_id.hi);
+                if (!used_states.insert(key).second) continue;
+                const auto it = old_states.find(key);
                 if (it != old_states.end()) new_states.push_back(*it->second);
             }
         }

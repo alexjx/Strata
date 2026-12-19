@@ -237,6 +237,8 @@ struct SavedConversation {
     // authority bit: false marks a replay below the store head (attach for skip, never append/base).
     StoreProvenance store;
     bool store_trusted = false;
+    // Runtime-only link to the last queued prefix of this exact RAM image.
+    std::shared_ptr<struct PrefixCommit> prefix_commit;
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {

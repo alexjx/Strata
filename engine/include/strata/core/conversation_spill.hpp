@@ -208,7 +208,7 @@ public:
     /// files outlive the process).  The folders of other fingerprints nobody holds are removed; when the stable folder is held by a
     /// live engine, this one falls back to its own per-process folder (persistent() false).
     bool open(const std::filesystem::path& root, std::string& error, size_t* cleaned = nullptr,
-              const uint64_t* persist_fp = nullptr) {
+              const uint64_t* persist_fp = nullptr, bool dedicated = false) {
         close();
         std::error_code ec;
         std::filesystem::create_directories(root, ec);
@@ -217,7 +217,7 @@ public:
             return false;
         }
         const std::string keep = persist_fp ? spill_detail::persist_name(*persist_fp) : std::string();
-        const size_t n = clean_dead(root, persist_fp != nullptr, keep);
+        const size_t n = dedicated ? 0 : clean_dead(root, persist_fp != nullptr, keep);
         if (cleaned) *cleaned = n;
         if (persist_fp) {
             const std::filesystem::path pdir = root / keep;
@@ -233,6 +233,7 @@ public:
                 }
             }
         }
+        if (dedicated) { error = "prefix model directory busy or unavailable"; return false; }
         std::random_device rd;
         char name[64];
         std::snprintf(name, sizeof name, "%lu-%08x%08x", spill_detail::own_pid(), (unsigned) rd(), (unsigned) rd());

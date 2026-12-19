@@ -429,6 +429,55 @@ void expect_pooled_row(const SavedConversation& img, uint64_t target, size_t lay
 }  // namespace
 
 int main() {
+    // Disk checkpoints survive RAM checkpoint eviction, subsequent appends, and a fork.
+    {
+        const Model model = tiny_model();
+        const std::string dir = mkdtemp_dir(), path = dir + "/grid.bin";
+        const auto base = make_image(model, 32, 521, {}, false);
+        const StoreIdentity id = identity_for(base);
+        AppendResult first;
+        make_store(path, base, 521, &first);
+        AppendOptions opt;
+        opt.prefix_interval = 32;
+        std::string error;
+        auto append = [&](uint64_t tokens, uint64_t fork, bool child) {
+            auto img = make_image(model, tokens, 521, {}, false);
+            if (child) mutate_after(img, 64, 77);
+            std::vector<SessionKvSource> sources;
+            check(store_image_sources(img, sources, error), error.c_str());
+            AppendInput in;
+            in.meta = &img;
+            in.kv = &sources;
+            in.live_tokens = tokens;
+            in.exact_prefix_check = true;
+            in.allow_branch = fork != 0;
+            in.fork_at = fork;
+            AppendResult result;
+            check(store_append(path, id, in, opt, result, error), error.c_str());
+            check_eq(result.state_bytes, first.state_bytes, "grid writes only new head state");
+        };
+        append(64, 0, false);
+        append(96, 0, false);
+        append(128, 0, false);
+        auto verify = [&](StoreId branch, uint64_t upto) {
+            OpenResult open;
+            check(store_open(path, id, true, {}, open, error), error.c_str());
+            for (uint64_t at = 32; at <= upto; at += 32) {
+                SavedConversation got;
+                if (!store_restore(path, id, at, true, {}, got, nullptr, nullptr, error, nullptr, branch)) {
+                    check(false, error.c_str());
+                    continue;
+                }
+                compare_image(got, make_image(model, at, 521, {}, true), "grid exact state after reopen");
+            }
+        };
+        verify({}, 128);
+        append(96, 64, true);
+        append(128, 0, true);
+        verify({}, 64);
+        verify(first.branch, 128);
+        fs::remove_all(dir);
+    }
     // B1a-1: manifest v2, stable per-store id, 192 B v2 branch log, v2 entry round-trip.
     {
         Model model = tiny_model();

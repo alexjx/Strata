@@ -264,6 +264,7 @@ struct AppendOptions {
     // head_write, head_fsync, dir_fsync, payload_done, commit_recheck, intent_write, wlock_wait.  A failure before
     // the head write leaves the old head reachable.
     std::function<int(const char*)> fault;
+    uint64_t prefix_interval = 0;  // Retain exact states at multiples of this many tokens. Zero keeps turn-only retention.
 };
 
 enum class AppendKind { noop, base, appended, branched, truncated, richer, skipped };

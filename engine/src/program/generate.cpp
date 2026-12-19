@@ -65,7 +65,7 @@
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/conversation_spill.hpp"
-#include "strata/core/conversation_spill_v2.hpp"
+#include "strata/core/prefix_writer.hpp"
 #include "strata/core/park_pool_policy.hpp"
 #include "strata/core/auto_cache.hpp"
 #include "strata/core/ple_residency.hpp"
@@ -1363,6 +1363,9 @@ struct Options {
     /// costing less than re-reading the matched prefix.  Off by default; a skip keeps the entry (no drop, no LRU
     /// touch) and only makes the prompt pass read more, never changes tokens.
     bool conversation_cache_read_cost = false;
+    std::string prefix_cache_dir;
+    int64_t prefix_cache_mib = 65536;
+    int64_t prefix_min_gain_ms = 1000;
     /// --memory-limit-mib N / STRATA_MEMORY_LIMIT_MIB: the total RAM this engine's container or cgroup may use, for a
     /// container that cannot see its real limit (0 or unset = none; the flag wins over the variable)
     int64_t memory_limit_mib = -1;
@@ -1587,6 +1590,10 @@ void usage() {
                  "                       file or an SSD spill entry), overriding --conversation-cache-min-free-mib there;\n"
                  "                       parking and saving keep the cache floor.  Default -1 = use the cache floor.\n"
                  "                       0 or more allows a restore with less headroom (below 512 warns: OOM risk)\n"
+                 "  --prefix-cache-dir DIR  --serve: persist exact 32768-token prefixes in a private directory\n"
+                 "                       (single GPU, INT8 text, replaces automatic spill)\n"
+                 "  --prefix-cache-mib N  persistent budget across models (default 65536 MiB, 0 disables prefixes)\n"
+                 "  --prefix-min-gain-ms N  minimum estimated time saved by a prefix restore (default 1000)\n"
                  "  --conversation-spill-direct  --serve: a snapshot larger than the RAM cache budget is captured and\n"
                  "                       written straight to the SSD tier instead of skipping the park (default off, as\n"
                  "                       before); the capture is admitted against --conversation-restore-min-free-mib\n"
@@ -4601,6 +4608,7 @@ int main(int argc, char** argv) {
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-min-tokens" ||
                  a == "--conversation-cache-park-gain" || a == "--conversation-spill-mib" ||
                  a == "--conversation-cache-rewind-keep" || a == "--conversation-restore-min-free-mib" ||
+                 a == "--prefix-cache-mib" || a == "--prefix-min-gain-ms" ||
                  a == "--session-min-free-mib" || a == "--memory-limit-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
@@ -4614,7 +4622,9 @@ int main(int argc, char** argv) {
                 else std::fprintf(stderr, "%s needs a nonnegative integer within range\n", a.c_str());
                 return 2;
             }
-            if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
+            if (a == "--prefix-cache-mib") o.prefix_cache_mib = number;
+            else if (a == "--prefix-min-gain-ms") o.prefix_min_gain_ms = number;
+            else if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
             else if (a == "--conversation-cache-min-free-mib") o.conversation_cache_min_free_mib = number;
             else if (a == "--conversation-restore-min-free-mib") o.conversation_restore_min_free_mib = number;
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = number;
@@ -4626,6 +4636,7 @@ int main(int argc, char** argv) {
             else o.conversation_cache_slots = (int) number;
         }
         else if (a == "--conversation-spill-persist") o.conversation_spill_persist = true;
+        else if (a == "--prefix-cache-dir") o.prefix_cache_dir = next(a.c_str());
         else if (a == "--conversation-spill-direct") o.conversation_spill_direct = true;
         else if (a == "--conversation-cache-read-cost") o.conversation_cache_read_cost = true;
         else if (a == "--conversation-spill-dir") o.conversation_spill_dir = next("--conversation-spill-dir");
@@ -16954,6 +16965,7 @@ int main(int argc, char** argv) {
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
         // K/V format and the arithmetic switches.  Sampling, seeds, draft tuning and the expert tier are not in it.
         std::optional<uint64_t> model_fp, config_fp, semantic_config_fp;
+        std::vector<strata::core::SessionModelFile> prefix_inputs;
         auto session_identity = [&](strata::core::SessionFileIdentity& id, std::string& e,
                                     const std::function<void()>& next_file) -> bool {
             if (!model_fp) {
@@ -16987,6 +16999,7 @@ int main(int argc, char** argv) {
                 if (!strata::core::session_model_fingerprint(files, fp, e, next_file))
                     return false;
                 model_fp = fp;
+                if (!o.prefix_cache_dir.empty()) prefix_inputs = std::move(files);
             }
             if (!config_fp) {
                 strata::core::SessionConfig c;
@@ -17041,7 +17054,12 @@ int main(int argc, char** argv) {
             return e != nullptr && e[0] != '\0' && e[0] != '0';
         }();
         // B3: automatic conversation spill through ConversationSpillV2, opt-in only.  The v1 spill stays the default.
-        const bool session_v2_spill_enabled = [] {
+        const bool prefix_mode = !o.prefix_cache_dir.empty() && !ss.shared_kv && stages.empty() &&
+                                 o.batch <= 1 && g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_int8 &&
+                                 conversations.enabled() && o.prefix_cache_mib > 0;
+        if (!o.prefix_cache_dir.empty() && o.prefix_cache_mib > 0 && !prefix_mode)
+            std::fprintf(stderr, "strata prefix: disabled (requires single-stage INT8, private KV and enabled conversation cache)\n");
+        const bool session_v2_spill_enabled = prefix_mode || [] {
             return strata::core::spill_v2_env_enabled(std::getenv("STRATA_SESSION_V2_SPILL"));
         }();
         const bool session_v2_spill_shared_root = [] {
@@ -17214,6 +17232,15 @@ int main(int argc, char** argv) {
                 geo_sources.push_back(std::move(src));
             }
             out = v2_identity(geo_meta, geo_sources, v1_config);
+            if (prefix_mode) {
+                std::vector<strata::core::SessionModelFile> draft;
+                if (use_df2) {
+                    draft.push_back({"dflash2", o.draft_model});
+                    if (!o.mtp_draft_vocab.empty()) draft.push_back({"dflash2 vocab", o.mtp_draft_vocab});
+                }
+                if (!strata::core::prefix_model_identity(*model_fp, prefix_inputs, draft, out.files.model, why))
+                    return false;
+            }
             return true;
         };
         // Per-request cvec/loop identity.  Each mode gets its own base when the mode first parks; candidate
@@ -17244,7 +17271,10 @@ int main(int argc, char** argv) {
         // serve only (a layer split's stage images are not written).  The file format, its identity and its read limits are the
         // session SAVE / RESTORE's.
         strata::core::ConversationSpill spill;
+        strata::core::PrefixBudget prefix_budget;
         std::optional<strata::core::ConversationSpillV2> spill_v2;
+        std::optional<strata::core::PrefixWriter> prefix_writer;
+        strata::core::PrefixWriter::Ticket prefix_tip;
         bool v2_spill_active = false;
         bool serial_park_on = false;        // C2 P1, v2 SSD take deferred past the park
         bool stream_capture_on = false;     // C2 P2, direct_spill captures through SessionKvSource
@@ -17309,9 +17339,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: no SSD tier: %s\n", why.c_str());
             }
         }
-        if (session_v2_spill_enabled && conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0) {
+        if (prefix_mode || (session_v2_spill_enabled && conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0)) {
             std::filesystem::path root;
-            if (!session_v2_spill_root_env.empty()) root = session_v2_spill_root_env;
+            if (prefix_mode) root = o.prefix_cache_dir;
+            else if (!session_v2_spill_root_env.empty()) root = session_v2_spill_root_env;
             else if (!o.conversation_spill_dir.empty()) root = o.conversation_spill_dir + "-v2";
             else if (!o.pack.empty()) {
                 std::filesystem::path p = std::filesystem::path(o.pack).lexically_normal();
@@ -17336,8 +17367,12 @@ int main(int argc, char** argv) {
                     why = "the runtime K/V identity cannot be built: " + ie;
                 } else {
                     std::error_code ec;
-                    std::filesystem::create_directories(root, ec);
-                    const std::filesystem::space_info sp = std::filesystem::space(root, ec);
+                    const uint64_t prefix_cap = uint64_t(o.prefix_cache_mib) << 20;
+                    if (!prefix_mode) std::filesystem::create_directories(root, ec);
+                    else if (!prefix_budget.open(root, vid.files.model, prefix_cap,
+                                                 uint64_t(o.session_min_free_mib) << 20, why))
+                        ec = std::make_error_code(std::errc::permission_denied);
+                    const auto sp = ec ? std::filesystem::space_info{} : std::filesystem::space(root, ec);
                     const uint64_t floor = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
                     const uint64_t existing = strata::core::ConversationSpillV2::disk_bytes(root, vid.files.model);
                     const uint64_t room = (!ec && sp.available > floor) ? sp.available - floor : 0;
@@ -17345,21 +17380,31 @@ int main(int argc, char** argv) {
                         ? session_v2_spill_cap_mib
                         : (o.conversation_spill_mib > 0 ? (uint64_t) o.conversation_spill_mib << 20 : 0);
                     const uint64_t total = room > UINT64_MAX - existing ? UINT64_MAX : room + existing;
-                    const uint64_t cap = requested ? std::min(requested, total)
+                    const uint64_t cap = prefix_mode ? prefix_cap : requested ? std::min(requested, total)
                                                    : strata::core::spill_default_budget(total, floor);
                     if (ec || cap < (uint64_t(64) << 20)) {
-                        why = ec ? "its disk cannot be read (" + ec.message() + ")" : "the disk is full";
+                        if (why.empty()) why = ec ? "its disk cannot be read (" + ec.message() + ")" : "the disk is full";
                     } else {
                         size_t cleaned = 0, adopted = 0;
                         spill_v2.emplace();
-                        if (!spill_v2->open(root, cap, vid, why, &cleaned, &adopted)) {
+                        if (!spill_v2->open(root, cap, vid, why, &cleaned, &adopted, prefix_mode ? &prefix_budget : nullptr)) {
                             spill_v2.reset();
                             why = "the v2 tier cannot be opened: " + why;
                         } else {
                             v2_spill_active = true;
-                            serial_park_on = session_v2_serial_park_env;
+                            if (prefix_mode) {
+                                prefix_writer.emplace(*spill_v2, floor, [] {
+                                    strata::platform::name_this_thread("strata-prefix");
+                                    StageThreads::spread_current_thread();
+                                });
+                                spill_cost.read_reread_tokens_per_ms = 8.0;
+                                std::fprintf(stderr, "strata prefix: 32768-token checkpoints, budget %lld MiB, minimum gain %lld ms\n",
+                                             (long long)o.prefix_cache_mib, (long long)o.prefix_min_gain_ms);
+                            }
+                            serial_park_on = prefix_mode || session_v2_serial_park_env;
                             stream_capture_on = session_v2_stream_capture_env && serial_park_on;
-                            stream_restore_on = session_v2_stream_restore_env && serial_park_on;
+                            stream_restore_on = prefix_mode ? ss.qsa_states[ss.qsa_primary()].kv_mode == 1
+                                                             : session_v2_stream_restore_env && serial_park_on;
                             if (session_v2_stream_capture_env && !serial_park_on)
                                 std::fprintf(stderr, "strata serve: STRATA_SESSION_V2_STREAM_CAPTURE requires "
                                                      "STRATA_SESSION_V2_SERIAL_PARK; disabled\n");
@@ -17407,6 +17452,8 @@ int main(int argc, char** argv) {
             SpillView out;
             if (v2_spill_active) {
                 std::vector<int32_t> ids32(ids.begin(), ids.end());
+                // The verifier needs the final prompt token to reconstruct logits.
+                if (prefix_mode && !ids32.empty()) ids32.pop_back();
                 const auto m = spill_v2->best(ids32, imgs, cvec, loop_key);
                 out.serial = m.serial; out.tokens = (int64_t) m.tokens; out.live = m.live; out.branch = m.branch;
             } else if (spill.enabled()) {
@@ -17489,7 +17536,7 @@ int main(int argc, char** argv) {
         auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why,
                                bool live_source,
                                const std::vector<strata::core::SessionKvSource>* kv = nullptr) -> bool {
-            if (!spill_on() || !img.stage_images.empty()) return false;
+            if (prefix_mode || !spill_on() || !img.stage_images.empty()) return false;
             const int64_t tokens = (int64_t) img.live.ids.size();
             if (v2_spill_active) {
                 strata::core::delta::StoreIdentity rid;
@@ -17832,7 +17879,7 @@ int main(int argc, char** argv) {
         // freed (spill_reclaim), or reused as it is when the next request wants it (the restore below).  The RAM gate's own
         // evictions wait for the writer, so the memory they free shows up in the reading.
         std::optional<strata::core::BackgroundWriter<strata::core::SavedConversation>> spill_writer;
-        if (spill_on()) {
+        if (spill_on() && !prefix_mode) {
             spill_writer.emplace([&](const strata::core::SavedConversation& s) { return spill_write(s, "evicted from RAM, written in the background", false); },
                                  [] { strata::core::spill_detail::lower_thread_priority(); });   // (it gives way to the serve loop)
             conversations.set_evict_sink([&](strata::core::SavedConversation&& v) {
@@ -17849,6 +17896,7 @@ int main(int argc, char** argv) {
         // #879: nothing parked is kept - the SSD tier's entries and what the writer holds (queued ones unwritten, the one in
         // flight once written).  How many conversations went.
         auto spill_clear = [&]() -> size_t {
+            if (prefix_writer) { prefix_writer->drain(); prefix_tip.reset(); }
             {
                 std::lock_guard<std::mutex> lk(live_store_mu);
                 live_store = {};
@@ -18083,7 +18131,7 @@ int main(int argc, char** argv) {
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
             const bool snapshot_over_budget = !conversations.budget_fits(estimate, held);
-            const bool direct_spill = o.conversation_spill_direct && snapshot_over_budget && spill_on() && stages.empty();
+            const bool direct_spill = !prefix_mode && o.conversation_spill_direct && snapshot_over_budget && spill_on() && stages.empty();
             // C2 P2: a direct spill can capture through the live K/V sources instead of a full host image.  It needs
             // only the metadata/state copy on the host; admit that, not the 13.5 GB image.  A retained K/V (reuse)
             // takes the old path: the streamed capture has no reuse and this keeps that case byte-for-byte.
@@ -18260,6 +18308,7 @@ int main(int argc, char** argv) {
                         std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
                         moved.empty() ? nullptr : &moved);
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
+                if (saved && prefix_writer && src.with_reuse) image.prefix_commit = prefix_tip;
                 if (saved && !park_store.store_id.zero() && park_store.head_tokens > 0) {
                     image.store = park_store;
                     image.store_trusted = park_store_trusted;
@@ -26071,7 +26120,8 @@ int main(int argc, char** argv) {
                 }   // (the other written ones are freed here: they are on the SSD tier)
             }
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
-            if (!from_ssd && spill_on() && spill_size() > 0 && stages.empty()) {
+            if (!from_ssd && spill_on() && spill_size() > 0 && stages.empty() &&
+                (!prefix_mode || (req_imgs.empty() && !want_loop_key && admit_slot < 0))) {
                 const SpillView sp = spill_best(ids, req_imgs, want_cvec, want_loop_key);
                 const int64_t best_other = std::max({resume, slot_tokens, parked.tokens});
                 // Pin the chosen entry immediately (before the plan/cost work and any background write): the
@@ -26107,7 +26157,7 @@ int main(int argc, char** argv) {
                             strata::core::SessionReadLimits plimits;
                             std::string pe;
                             if (spill_v2->plan_serial(sp.serial, restore_id, (uint64_t) sp.tokens,
-                                                      plimits, preplan, pe, &prest)) {
+                                                      plimits, preplan, pe, &prest, sp.branch)) {
                                 cost_bytes = preplan.payload_bytes + preplan.state_bytes;
                                 gain_tokens = (int64_t) preplan.restore_tokens - best_other;
                             }
@@ -26115,11 +26165,14 @@ int main(int argc, char** argv) {
                     }
                     double gain_ms = 0.0, cost_ms = 0.0;
                     bool read_worth = true;
-                    if (o.conversation_cache_read_cost) {
+                    if (prefix_mode || o.conversation_cache_read_cost) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
                         gain_ms = spill_cost.read_gain_ms(gain_tokens);
                         cost_ms = spill_cost.read_cost_ms(cost_bytes);
-                        read_worth = spill_cost.worth_read(gain_tokens, cost_bytes);
+                        if (prefix_mode) {
+                            gain_ms = gain_tokens / spill_cost.read_reread_tokens_per_ms;
+                            read_worth = gain_ms - cost_ms > o.prefix_min_gain_ms;
+                        } else read_worth = spill_cost.worth_read(gain_tokens, cost_bytes);
                     }
                     if (!read_worth) {
                         // Soft skip: keep the entry, do not touch its LRU age, and let the prompt pass read the
@@ -26879,6 +26932,14 @@ int main(int argc, char** argv) {
                 }
                 // B5 move-order: capture the restored token count before moving live.ids/imgs, then pass it
                 // to the trust helper (the helper otherwise sees the now-empty image).
+                if (prefix_writer) {
+                    prefix_tip = incoming->prefix_commit;
+                    if (from_ssd && incoming->store.proves_prefix()) {
+                        prefix_tip = std::make_shared<strata::core::PrefixCommit>();
+                        prefix_tip->tokens = incoming->store.head_tokens;
+                        prefix_tip->proof = incoming->store;
+                    }
+                }
                 const uint64_t incoming_live_tokens = incoming->live.ids.size();
                 live = std::move(incoming->live.ids);
                 live_imgs = std::move(incoming->live.imgs);
@@ -26921,6 +26982,14 @@ int main(int argc, char** argv) {
 #else
                     conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
 #endif
+                }
+                if (prefix_writer && from_ssd && pending_restore.cost_bytes) {
+                    const auto restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    if (restore_ms > 0) {
+                        std::lock_guard<std::mutex> lk(spill_cost_mu);
+                        strata::core::SpillCost::blend(spill_cost.restore_bytes_per_ms,
+                                                      pending_restore.cost_bytes / restore_ms);
+                    }
                 }
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
                 lent_slot = -1;   // (the main session holds the parked conversation now)
@@ -27184,6 +27253,40 @@ int main(int argc, char** argv) {
             }
 #endif
             const int64_t read_from = reread_to > 0 ? 0 : resume;
+            using PrefixWriter = strata::core::PrefixWriter;
+            constexpr int64_t grid = PrefixWriter::interval;
+            const bool persist = prefix_writer && req_ckpt && req_imgs.empty() && !want_loop_key &&
+                                 admit_slot < 0 && slot_source < 0 && !borrow && reread_to <= 0;
+            if (!persist) prefix_tip.reset();
+            else PrefixWriter::rewind(prefix_tip, read_from);
+            auto capture_prefix = [&](const auto& history, int64_t end) {
+                if (!persist || end <= 0 || end % grid || (prefix_tip && prefix_tip->tokens >= uint64_t(end))) return;
+                try {
+                    const auto mem = strata::core::sample_host_memory();
+                    if (!mem || mem->available < (uint64_t(o.conversation_cache_min_free_mib) << 20) + PrefixWriter::max_bytes ||
+                        prefix_writer->available() < (64u << 20)) {
+                        std::fprintf(stderr, "strata prefix: skip %lld (memory pressure)\n", (long long)end);
+                        return;
+                    }
+                    std::vector<int32_t> tokens(history.begin(), history.begin() + end);
+                    // A cost-gated miss or exact-length replay may have recomputed an
+                    // already durable endpoint. Avoid writing it or claiming its lineage.
+                    if (spill_v2->best(tokens, req_imgs, want_cvec, want_loop_key).tokens == uint64_t(end)) return;
+                    const std::vector<ConvCheckpoint> none;
+                    const strata::core::ConversationView view{tokens, req_imgs, none, want_cvec};
+                    strata::core::SavedConversation meta;
+                    std::vector<strata::core::SessionKvSource> kv;
+                    strata::core::delta::StoreIdentity identity;
+                    std::string why;
+                    if (!v2_identity_for(want_cvec, 0, identity, why) ||
+                        !strata::core::conversation_snapshot_sources(meta, kv, view, ss, g, use_mtp ? &mtp.kv_state() : nullptr, why) ||
+                        !prefix_writer->enqueue(prefix_tip, std::move(meta), std::move(kv), identity))
+                        std::fprintf(stderr, "strata prefix: skip %lld (%s)\n", (long long)end,
+                                     why.empty() ? "staging limit or copy failure" : why.c_str());
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "strata prefix: capture failed (%s)\n", e.what());
+                }
+            };
             // STRATA_MTP_ROOM_MIN: opened here, once the reused prefix is known - the threshold counts the tokens this
             // request reads (an agent turn on a long conversation reads a few hundred and gains nothing from the room).
             // Before `lend()` below, so a relayout re-carves with the room (its slots are the drafter's own bytes).
@@ -29182,6 +29285,10 @@ int main(int argc, char** argv) {
                 cuts.push_back(pin_at);
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
+            if (persist) {
+                for (int64_t cut = (read_from / grid + 1) * grid; cut < n; cut += grid) cuts.push_back(cut);
+                std::sort(cuts.begin(), cuts.end());
+            }
             int64_t at = read_from;
             // STRATA_ADMIT_MERGE_FIRST: the last part, when it goes through the windows, leaves its last tokens (up to
             // max_t with the last prompt token) to the first window, which starts at merge_at (-1: the first window
@@ -29271,8 +29378,13 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
-                if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
+                const bool prefix_boundary = persist && to % grid == 0;
+                if (prefix_boundary) capture_prefix(ids, to);
+                // Keep the newest disk boundary available for RAM rollback. Recomputing
+                // it from an older checkpoint loses the proof needed for a delta append.
+                const bool keep_prefix = prefix_boundary && n - 1 - to < grid;
+                if ((keep_prefix || to == turn_at || to == root_at || to == message_at || to == pin_at) &&
+                    !checkpoint_at(to, nullptr, !keep_prefix && to == message_at && to != turn_at && to != root_at && to != pin_at)) {
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
                         std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                         return 1;
@@ -31832,6 +31944,8 @@ int main(int argc, char** argv) {
                 }
                 // A merged window contains prompt rows: every one must still be committed.
                 // Otherwise do not cache accepted rows whose outputs this request cannot emit.
+                // Commit only verified rows through the next exact boundary.
+                if (persist && !merged) a = std::min<int>(a, int(grid - p % grid - 1));
                 if ((stop_bound || hold_on) && !merged)
                     a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
                                                            hold_on ? req_hold_n : -1, req_hold_id, outv.data()),
@@ -31877,6 +31991,14 @@ int main(int argc, char** argv) {
                 }
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
+                if (persist && consumed.size() % grid == 0) {
+                    if (!ver.wait_commit(err)) {
+                        if (adapt_thr.joinable()) adapt_thr.join();
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                    capture_prefix(consumed, (int64_t)consumed.size());
+                }
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2) df2.note_rows(window.data(), a + 1, p);
                 if (ver.qsa_sel_dev() != nullptr && ver.qsa_sel_cap() > 0) {

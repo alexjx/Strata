@@ -874,11 +874,53 @@ system prompt with a billing header that changes on every request; the server pi
 | `--conversation-cache-swap-block-mib N` (opt-in) | Exchange compatible host K/V in blocks when switching between parked conversations, reusing the incoming buffers for the outgoing conversation. Set `N` to any whole number from 1 to 256 MiB (for example `17`); default `0` disables it and keeps the original switch and K/V retention. An existing retained K/V prefix that matches the current conversation uses the ordinary park and restore path instead of exchange. |
 | `--conversation-cache-park-gain N` (opt-in) | Park a conversation again only after it advanced N tokens past the copy it would replace. |
 | `--conversation-cache-rewind-keep N` (opt-in) | When a request continues this conversation and at most N of the engine's newest tokens lie past the point where it resumes (for example, the reasoning that a client strips and does not send back), the conversation is not parked. The follow-up then reads only its new tokens instead of first copying the conversation's whole K/V cache. Those N tokens are read again only if that earlier branch is used again. A request that shares only a small part of the conversation (for example only the system prompt) is parked as before. Default `0` parks as before. |
+| `--prefix-cache-dir DIR` (experimental, off by default) | Persist exact checkpoints every 32,768 tokens, even when the conversation fits in RAM. Requires an enabled conversation cache, one GPU, private INT8 KV and a single text request at a time. Use a dedicated private directory. |
+| `--prefix-cache-mib N` | Set the persistent prefix budget shared across all models in the directory. Default 65536 MiB (64 GiB). Set to 0 to disable prefix reads and writes. |
+| `--prefix-min-gain-ms N` | Restore a prefix only when its estimated advantage over the best live or RAM match exceeds N milliseconds. Default 1000. The engine starts at 8,000 tokens/s and learns from long prompt reads. |
 | `--conversation-spill-persist` (opt-in) | Keep the SSD tier of the conversation cache across engine restarts and reboots. The tier then lives in `<data>/conversation-spill/fp-<model fingerprint>/`; at start the entries written by the same model and settings are adopted and found by token prefix like spills of the current run (a resumed session reads its tokens back from the SSD instead of prefilling them), and the folders of other models are removed. A second engine of the same model uses its own per-process folder. Entries have no time limit: one goes only when the size cap needs room (least recently used, read or written, first) or when a longer spill of the same conversation replaces it. Reading an entry leaves it on disk. Default off: a per-process folder removed when the engine ends. |
 | `--conversation-cache-min-free-mib N` | RAM floor, default 2560. Parking, saving and (unless `--conversation-restore-min-free-mib` is set) restoring a session are skipped when less than the snapshot plus the floor is available. |
 | `--conversation-restore-min-free-mib N` (opt-in) | RAM floor for restoring a session only (a saved session file or an SSD spill entry), in MiB. `-1` (default) uses `--conversation-cache-min-free-mib`, so the stock path is unchanged; `0` or more overrides the floor for restores while parking and saving keep the cache floor. Values below 512 print a warning: the restored session's parse has little headroom, and an OOM or heavy reclaim is possible. |
 | `--conversation-spill-direct` (opt-in) | When a conversation's snapshot is larger than the RAM cache budget, capture it and write it straight to the SSD tier instead of skipping the park; the parked RAM conversations are kept as they are. The capture is admitted against `--conversation-restore-min-free-mib` (so a 64 GiB request can capture a 1M snapshot with a 512 MiB floor). Default off: such a park is skipped as before. |
 | `--memory-limit-mib N` (or `STRATA_MEMORY_LIMIT_MIB`) | Total RAM this engine's container may use, for when a container cannot see its own limit. Config `args`: `"--memory-limit-mib", "102400"`. `0` = none. |
+
+**Persistent prefixes on Linux.** To try the experimental cache, add these arguments to the engine profile and mount a writable local directory there. Keep the model and runtime mounts read-only.
+
+```json
+["--prefix-cache-dir", "/cache/prefixes", "--prefix-cache-mib", "65536"]
+```
+
+The directory must be absent or owned by the engine user with private permissions (0700).
+Only one engine can use it at a time. It contains sensitive prompt tokens and inference state in plaintext.
+Use a separate root per trust boundary. Keep it separate from the ordinary spill and session directories.
+The engine logs a reason if the prefix tier cannot start. Ordinary conversation parking remains available.
+
+Each engine load selects a model folder using sampled model contents and file metadata (device, inode,
+modification and change times), including the active draft inputs. Keep these files immutable while loaded.
+Switching back can reuse surviving checkpoints. Copying or touching weights may cause a safe miss.
+This is a local cache identity check, not full verification of every model byte. Restore also checks the
+cache ABI, model geometry, semantic configuration, matching token prefix and stored state and KV checksums.
+
+With this option, the 32K grid replaces automatic whole-conversation spill. The engine copies the new KV range and exact
+recurrent state at each boundary and writes them on a background thread. A 100K prompt can therefore resume at 32K,
+64K or 96K. A 101K continuation adds no new checkpoint. A replay needs at least one fresh token for logits.
+The latest prefill boundary also participates in normal RAM checkpoint eviction so a short turn can reuse
+the same state and extend the disk history. If that state is lost, recomputing the same tokens does not prove
+the same KV history. The writer may need a fresh base. Splitting prefill at these boundaries can change
+floating-point results and even greedy output compared with a run with different splits.
+Explicit session saves are independent. Images, shared KV, split layers and batch admission are outside this mode.
+A request with `strata_checkpoint: false` can reuse a prefix without creating a checkpoint.
+
+`--prefix-cache-mib` limits logical file bytes across model folders. It only takes effect with `--prefix-cache-dir`.
+`--conversation-spill-mib` controls ordinary pressure-driven spill only. Setting it to 0 leaves prefixes enabled.
+When prefixes are disabled, ordinary spill follows its own settings. Set both budgets to 0 to disable both tiers.
+The free-space floor still applies. Under pressure, the writer reclaims inactive model stores by last use, then
+unpinned stores of this model. It skips writes if it cannot make room safely. Large writes also require RAM headroom.
+Staged payloads have a 1 GiB budget including work in progress. A slow disk or failed capture may leave gaps.
+Capacity controls retained data, not daily write volume. The first write includes the prefix up to the checkpoint.
+Subsequent writes on a proven continuation append only changed pages, state and metadata.
+Look for `strata prefix: committed` and `strata prefix: skip` in stderr. Clean shutdown drains queued writes.
+After a crash only published checkpoints are reusable. To remove all models' cached data, stop the engine and
+remove its dedicated prefix directory.
 
 The RAM figure the floor is checked against is the smallest of `MemAvailable`, the room under each cgroup limit visible to
 the engine (v2 `memory.max` and `memory.high`, v1 `memory.limit_in_bytes`, less clean inactive file cache) and the

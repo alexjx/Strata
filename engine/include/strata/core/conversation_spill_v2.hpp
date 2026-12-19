@@ -11,6 +11,7 @@
 #include "strata/core/conversation_delta.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_spill.hpp"
+#include "strata/core/prefix_budget.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -166,7 +167,8 @@ public:
     ConversationSpillV2& operator=(const ConversationSpillV2&) = delete;
 
     bool open(const std::filesystem::path& root, uint64_t cap, const delta::StoreIdentity& identity,
-              std::string& error, size_t* cleaned = nullptr, size_t* adopted = nullptr) {
+              std::string& error, size_t* cleaned = nullptr, size_t* adopted = nullptr,
+              PrefixBudget* root_budget = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         foreign_.clear();
@@ -177,7 +179,9 @@ public:
         budget_ = Budget{cap, 0, 0, 0};
         if (adopted) *adopted = 0;
         const uint64_t model = identity.files.model;
-        if (!ns_.open(root, error, cleaned, &model)) return false;
+        root_budget_ = root_budget;
+        if (root_budget_ && !root_budget_->prepare(0, 0, budget_.cap, error)) return false;
+        if (!ns_.open(root, error, cleaned, &model, root_budget_ != nullptr)) return false;
         if (!ns_.persistent()) return true;
         const size_t n = adopt_locked(identity, error);
         if (adopted) *adopted = n;
@@ -549,6 +553,10 @@ public:
                 for (size_t i = 0; i < entries_.size(); ++i) {
                     if (entries_[i].kind == Kind::v2 && entries_[i].store_id == provenance->store_id) best = i;
                 }
+            }
+            if (options.prefix_interval && provenance_store && best == SIZE_MAX) {
+                error = "parent store evicted";
+                return false;
             }
             if (best == SIZE_MAX && prefix_fallback && !provenance_store) {
                 for (size_t i = 0; i < entries_.size(); ++i) {
@@ -978,6 +986,9 @@ public:
         out.live.ids = plan.ids;
         out.live.imgs = plan.images;
         for (const auto& cp : plan.checkpoints) {
+            // The grid stays on disk. Reading every ancestor here would restore
+            // quadratic work and consume a full set of RAM checkpoint slots.
+            if (root_budget_) break;
             if (!cp.has_state || cp.tokens >= plan.restore_tokens) continue;
             delta::RestorePlan cplan;
             delta::StoreStatus cst;
@@ -1061,6 +1072,9 @@ public:
         // Materialize the state-backed checkpoint table at/below the restored prefix.  A corrupt member is a
         // per-target miss, not a store failure; the image/plan remain valid.
         for (const auto& cp : plan.checkpoints) {
+            // The grid stays on disk. Reading every ancestor here would restore
+            // quadratic work and consume a full set of RAM checkpoint slots.
+            if (root_budget_) break;
             if (!cp.has_state || cp.tokens >= plan.restore_tokens) continue;
             SavedConversation cimg;
             delta::StoreStatus cst;
@@ -1548,7 +1562,7 @@ private:
         }
     }
     void evict_locked(uint64_t keep, std::vector<Entry>* evicted) {
-        while (budget_.over() && entries_.size() > 1) {
+        while (budget_.over() && entries_.size() > (root_budget_ ? 0u : 1u)) {
             const size_t i = lru_locked(keep);
             if (i == SIZE_MAX) break;
             Entry e = entries_[i];
@@ -1559,8 +1573,12 @@ private:
         }
     }
     void reserve_locked(uint64_t need, uint64_t keep, std::string& error, std::vector<Entry>* evicted) {
+        if (root_budget_) {
+            if (!root_budget_->prepare(need, budget_.reserved, budget_.cap, error, budget_.used + budget_.foreign)) return;
+            if (need > budget_.cap) { error = "prefix store exceeds cap"; return; }
+        }
         if (budget_.reserve(need)) return;
-        while (entries_.size() > 1 && budget_.used + budget_.foreign + need > budget_.cap) {
+        while (entries_.size() > (root_budget_ ? 0u : 1u) && budget_.used + budget_.foreign + need > budget_.cap) {
             const size_t i = lru_locked(keep);
             if (i == SIZE_MAX) break;
             Entry e = entries_[i];
@@ -1569,7 +1587,8 @@ private:
             entries_.erase(entries_.begin() + (ptrdiff_t) i);
             if (evicted) evicted->push_back(std::move(e));
         }
-        if (!budget_.reserve(need)) error = "spill cap: not enough room (own + foreign)";
+        if (!budget_.reserve(need))
+            error = root_budget_ ? "prefix cache budget exhausted" : "spill cap: not enough room (own + foreign)";
     }
     void drop_covered_v1(const Entry& v2) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1736,6 +1755,17 @@ private:
                 v.head_demoted = b.head_demoted; v.anchor_tokens = b.anchor_tokens;
                 v.checkpoints = b.checkpoints;
                 if (b.id == o.branch) { v.live_ids = o.head_ids; v.live_imgs = o.head_images; }
+                else if (root_budget_ && !b.head_demoted) {
+                    // Rebuild the matching index for sibling branches, without materializing KV.
+                    delta::RestorePlan branch_plan;
+                    std::string why;
+                    if (delta::store_plan_restore(u, identity, b.head_tokens, {}, branch_plan, why,
+                                                  nullptr, b.id, false, true) &&
+                        branch_plan.restore_tokens == b.head_tokens) {
+                        v.live_ids = std::move(branch_plan.ids);
+                        v.live_imgs = std::move(branch_plan.images);
+                    }
+                }
                 e.branches.push_back(std::move(v));
             }
             e.provenance.store_id = o.store_id;
@@ -1856,12 +1886,23 @@ private:
             if (sm != "SPM3") { std::string se2; write_sidecar(e, se2); }
             e.used = ++tick_;
             budget_.used += e.bytes;
-            found.push_back({std::move(e), adopted_at});
+            auto last_use = adopted_at;
+            if (root_budget_) {
+                std::error_code time_error;
+                const auto t = fs::last_write_time(e.sidecar, time_error);
+                if (!time_error) last_use = t;
+            }
+            found.push_back({std::move(e), last_use});
         }
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.e.used < b.e.used; });
-        for (auto& f : found) entries_.push_back(std::move(f.e));
+        if (root_budget_)
+            std::stable_sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t < b.t; });
+        for (auto& f : found) {
+            if (root_budget_) f.e.used = ++tick_;
+            entries_.push_back(std::move(f.e));
+        }
         next_serial_ = max_serial + 1;
-        while (budget_.over() && entries_.size() > 1) {
+        while (budget_.over() && entries_.size() > (root_budget_ ? 0u : 1u)) {
             const size_t i = lru_locked(0);
             if (i == SIZE_MAX) break;
             Entry e = entries_[i];
@@ -1877,6 +1918,7 @@ private:
     }
 
     mutable std::mutex mu_;
+    PrefixBudget* root_budget_ = nullptr;
     SpillNamespace ns_;
     std::vector<Entry> entries_;
     std::vector<ForeignStore> foreign_;
